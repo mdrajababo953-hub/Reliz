@@ -53,6 +53,7 @@ class MainActivityLaunchTest {
 
     val controller = Robolectric.buildActivity(MainActivity::class.java).create().start().resume()
     val activity = controller.get()
+    IntegrityGuard.verifyOrExitAsync(app, activity)
     assertFalse(activity.isFinishing)
     assertNull(IntegrityGuard.permanentLockReason.value)
     assertFalse(IntegrityGuard.isTamperLocked(app))

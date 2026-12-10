@@ -180,7 +180,6 @@ import com.example.ui.theme.RoyalAmber
 import com.example.ui.theme.RoyalGold
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCrimson
-import com.example.firebase.PersonalVaultLoader
 import com.example.ui.theme.SovereignPanelBase
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -210,13 +209,9 @@ fun PyRunnerScreen() {
   val viewModel: PyRunnerViewModel = viewModel(
     factory = viewModelFactory {
       initializer {
-        val firestore = PersonalVaultLoader.getFirestore(application)
         PyRunnerViewModel(
           app = application,
-          repo = VipAndPresenceRepository(
-            context = application,
-            db = firestore,
-          ),
+          repo = VipAndPresenceRepository(context = application),
         )
       }
     },
@@ -236,9 +231,9 @@ fun PyRunnerScreen() {
 
   LaunchedEffect(Unit) {
     val act = context.findActivity()
-    IntegrityGuard.verifyOrExit(context, act)
+    IntegrityGuard.verifyOrExitAsync(context, act)
     kotlinx.coroutines.delay(650L)
-    IntegrityGuard.verifyOrExit(context, act)
+    IntegrityGuard.verifyOrExitAsync(context, act)
   }
 
   val overlaySettingsLauncher =
@@ -258,7 +253,7 @@ fun PyRunnerScreen() {
     val observer = LifecycleEventObserver { _, event ->
       when (event) {
         Lifecycle.Event.ON_RESUME -> {
-          IntegrityGuard.verifyOrExit(context, context.findActivity())
+          IntegrityGuard.verifyOrExitAsync(context, context.findActivity())
           viewModel.refreshOverlayPermission()
           viewModel.checkPendingGoogleLogin()
           viewModel.onAppForegrounded()

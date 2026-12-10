@@ -48,17 +48,38 @@ sealed class VipActivationFailure(message: String) : Exception(message) {
   class KeyExpired(msg: String) : VipActivationFailure(msg)
 }
 
-class VipAndPresenceRepository(
+class VipAndPresenceRepository private constructor(
   context: Context,
-  private val db: FirebaseFirestore,
-  private val auth: FirebaseAuth = Firebase.auth,
+  private val dbProvider: () -> FirebaseFirestore,
+  private val authProvider: () -> FirebaseAuth,
 ) {
   constructor(context: Context) : this(
     context = context.applicationContext,
-    db = PersonalVaultLoader.getFirestore(context.applicationContext),
+    dbProvider = { PersonalVaultLoader.getFirestore(context.applicationContext) },
+    authProvider = {
+      PersonalVaultLoader.ensureFirebaseInitialized(context.applicationContext)
+      Firebase.auth
+    },
+  )
+
+  constructor(
+    context: Context,
+    db: FirebaseFirestore,
+    auth: FirebaseAuth? = null,
+  ) : this(
+    context = context.applicationContext,
+    dbProvider = { db },
+    authProvider = {
+      auth ?: run {
+        PersonalVaultLoader.ensureFirebaseInitialized(context.applicationContext)
+        Firebase.auth
+      }
+    },
   )
 
   private val appContext: Context = context.applicationContext
+  private val db: FirebaseFirestore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { dbProvider() }
+  private val auth: FirebaseAuth by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { authProvider() }
   private val random = SecureRandom()
   private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
   private val vaultStore = LocalVipVaultStore(appContext)

@@ -25,9 +25,13 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.zip.CRC32
 import java.util.zip.ZipFile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 object IntegrityGuard {
 
@@ -47,6 +51,14 @@ object IntegrityGuard {
 
   private val _permanentLockReason = MutableStateFlow<String?>(null)
   val permanentLockReason: StateFlow<String?> = _permanentLockReason.asStateFlow()
+
+  private val bgVerifyScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+  @Volatile
+  private var cachedStaticVerifyPassed: Boolean = false
+
+  @Volatile
+  private var cachedSigningCertSha256: String? = null
 
   private val ALLOWED_ACTIVITIES = setOf(
     "com.example.MainActivity",
@@ -122,6 +134,7 @@ object IntegrityGuard {
   @Suppress("DEPRECATION")
   fun getSigningCertSha256(context: Context): String {
     if (isRobolectricHost()) return "robolectric"
+    cachedSigningCertSha256?.let { return it }
     return try {
       val appCtx = context.applicationContext
       val pm = appCtx.packageManager
@@ -138,7 +151,9 @@ object IntegrityGuard {
       }
       if (certs.isNullOrEmpty()) return ""
       val digest = MessageDigest.getInstance("SHA-256").digest(certs[0].toByteArray())
-      digest.joinToString("") { "%02x".format(it) }
+      val hex = digest.joinToString("") { "%02x".format(it) }
+      cachedSigningCertSha256 = hex
+      hex
     } catch (_: Throwable) {
       ""
     }
@@ -165,10 +180,13 @@ object IntegrityGuard {
     try {
       val mapsFile = File("/proc/self/maps")
       if (mapsFile.isFile) {
-        val content = mapsFile.readText(Charsets.UTF_8).lowercase()
-        for (marker in SUSPICIOUS_MAP_MARKERS) {
-          if (content.contains(marker)) return true
+        val hit = mapsFile.bufferedReader(Charsets.UTF_8).useLines { lines ->
+          lines.any { rawLine ->
+            val line = rawLine.lowercase()
+            SUSPICIOUS_MAP_MARKERS.any { line.contains(it) }
+          }
         }
+        if (hit) return true
       }
     } catch (_: Throwable) {
     }
@@ -256,6 +274,8 @@ object IntegrityGuard {
     if (!isRobolectricHost()) return
     HardwareCryptoVault.deleteSlot(context.applicationContext, SLOT_TAMPER_LOCK)
     clearPendingTamperReport(context)
+    cachedStaticVerifyPassed = false
+    cachedSigningCertSha256 = null
     _permanentLockReason.value = null
     crackNotifSentInProcess = false
   }
@@ -306,9 +326,15 @@ object IntegrityGuard {
     if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
       return "Debugger detected."
     }
-      if (hasActiveInstrumentationOrHooks()) {
-        return "Runtime hook framework (Frida / Xposed / LSPosed) detected."
-      }
+    if (hasActiveInstrumentationOrHooks()) {
+      return "Runtime hook framework (Frida / Xposed / LSPosed) detected."
+    }
+    if (activity != null && !verifyActivityViewTree(activity)) {
+      return "Injected UI overlay detected."
+    }
+    if (!isRobolectricHost() && cachedStaticVerifyPassed) {
+      return null
+    }
       val pkgName = appCtx.packageName
       if (!RuntimeVault.isPackageDigestValid(pkgName)) {
         return "Modified package identity detected."
@@ -424,6 +450,9 @@ object IntegrityGuard {
         bundle.sealedVipName.isEmpty()
       ) {
         return "Runtime vault signature verification failed."
+      }
+      if (!isRobolectricHost()) {
+        cachedStaticVerifyPassed = true
       }
       return null
     }
@@ -668,6 +697,26 @@ object IntegrityGuard {
     return false
   }
 
+  fun verifyOrExitAsync(context: Context, activity: Activity? = null) {
+    if (isRobolectricHost()) {
+      verifyOrExit(context, activity)
+      return
+    }
+    val appCtx = context.applicationContext
+    bgVerifyScope.launch {
+      verifyOrExit(appCtx, null)
+    }
+    if (activity != null) {
+      runCatching {
+        activity.window?.decorView?.post {
+          if (!activity.isFinishing && !activity.isDestroyed && !verifyActivityViewTree(activity)) {
+            triggerPermanentCrackBlock(appCtx, "Injected UI overlay detected.")
+          }
+        }
+      }
+    }
+  }
+
   fun triggerServerBanLock(context: Context, reason: String) {
     applyPermanentBlock(
       context = context,
@@ -692,6 +741,7 @@ object IntegrityGuard {
     prefix: String,
     reportToServer: Boolean,
   ) {
+    cachedStaticVerifyPassed = false
     val appCtx = context.applicationContext
     val cleanReason = reason.trim().ifBlank {
       "Unauthorized modification or crack attempt detected."

@@ -18,7 +18,7 @@ class MainActivity : ComponentActivity() {
     if (!BuildConfig.DEBUG && !Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
       window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
-    IntegrityGuard.verifyOrExit(this, this)
+    IntegrityGuard.verifyOrExitAsync(this, this)
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -32,6 +32,6 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
-    IntegrityGuard.verifyOrExit(this, this)
+    IntegrityGuard.verifyOrExitAsync(this, this)
   }
 }

@@ -191,6 +191,13 @@ data class PyRunnerUiState(
     get() = adminTamperAlerts.count { !it.read }
 }
 
+private data class DeviceStartupSnapshot(
+  val integrityOk: Boolean,
+  val localVip: VipAccessState,
+  val savedRailway: com.example.firebase.RailwaySessionRecord?,
+  val routeSettings: NetworkRouteSettings,
+)
+
 class PyRunnerViewModel(
   private val app: Application,
   private val repo: VipAndPresenceRepository,
@@ -252,7 +259,13 @@ class PyRunnerViewModel(
   private val vercelVerifyMessageFlow = MutableStateFlow<String?>(null)
   private val vercelVerifyOkFlow = MutableStateFlow<Boolean?>(null)
   private val railwayUiFlow = MutableStateFlow(RailwayUiSnapshot())
-  private val networkRouteSettingsFlow = MutableStateFlow(repo.loadNetworkRouteSettings())
+  private val networkRouteSettingsFlow = MutableStateFlow(
+    if (com.example.security.NativeShieldBridge.isRobolectricHost()) {
+      repo.loadNetworkRouteSettings()
+    } else {
+      NetworkRouteSettings()
+    },
+  )
   private val showNetworkRouteDialogFlow = MutableStateFlow(false)
   private val isRelocatingRegionFlow = MutableStateFlow(false)
   private val regionRelocateMessageFlow = MutableStateFlow<String?>(null)
@@ -538,13 +551,92 @@ class PyRunnerViewModel(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5_000),
       initialValue = run {
-        val initCfg = repo.loadCachedGlobalConfig()
-        val initSig = "${initCfg.notifTitle}|${initCfg.notifMessage}|${initCfg.notifAccent}"
-        val savedDismissedSig = repo.loadDismissedNotifSignature()
-        val initVip = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName)
-        val savedRailway = repo.loadRailwaySession()
-        val initRailway = if (savedRailway != null && savedRailway.modulesReady) {
-          RailwayUiSnapshot(
+        val initialCfg = globalConfigFlow.value
+        val initSig = "${initialCfg.notifTitle}|${initialCfg.notifMessage}|${initialCfg.notifAccent}"
+        val savedDismissedSig = dismissedTopNotifSignatureFlow.value
+        val isHostRobolectric = com.example.security.NativeShieldBridge.isRobolectricHost()
+        val initialLocalVip = if (isHostRobolectric) {
+          repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName)
+        } else {
+          VipAccessState(deviceShieldId = deviceShieldId, deviceName = deviceName)
+        }
+        val initRailway = if (isHostRobolectric) {
+          val savedRailway = repo.loadRailwaySession()
+          if (savedRailway != null && savedRailway.modulesReady) {
+            RailwayUiSnapshot(
+              stage = RailwayGateStage.READY,
+              accountLabel = savedRailway.accountEmail.ifBlank { savedRailway.accountName }.ifBlank { savedRailway.userId },
+              runnerUrl = savedRailway.runnerUrl,
+              setupPhase = "READY",
+              setupProgress = 1f,
+              setupMessage = "Cloud runtime connected",
+            )
+          } else {
+            RailwayUiSnapshot(stage = RailwayGateStage.API_GATE)
+          }
+        } else {
+          RailwayUiSnapshot(stage = RailwayGateStage.CHECKING)
+        }
+        PyRunnerUiState(
+          hasOverlayPermission = overlayPermissionFlow.value,
+          vipState = initialLocalVip,
+          vipFreePost = vipFreePostFlow.value,
+          globalConfig = initialCfg,
+          adminLockoutStatus = adminLockoutStatusFlow.value,
+          currentSigningCertSha256 = currentSigningCertSha256,
+          permanentLockReason = IntegrityGuard.permanentLockReason.value,
+          isTopNotificationDismissed = (savedDismissedSig != null && savedDismissedSig == initSig),
+          isGatewayConnected = false,
+          railwayUiState = initRailway,
+          networkRouteSettings = networkRouteSettingsFlow.value,
+        )
+      },
+    )
+
+  init {
+    applyTerminalBufferConfig(globalConfigFlow.value)
+    isGatewayConnectedFlow.value = false
+    if (com.example.security.NativeShieldBridge.isRobolectricHost()) {
+      val integrityOk = IntegrityGuard.verifyOrExit(app)
+      applyVerifiedVipState(repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName))
+      val savedRailway = repo.loadRailwaySession()
+      if (savedRailway != null && savedRailway.modulesReady) {
+        railwayUiFlow.value = RailwayUiSnapshot(
+          stage = RailwayGateStage.READY,
+          accountLabel = savedRailway.accountEmail.ifBlank { savedRailway.accountName }.ifBlank { savedRailway.userId },
+          runnerUrl = savedRailway.runnerUrl,
+          setupPhase = "READY",
+          setupProgress = 1f,
+          setupMessage = "Cloud runtime connected",
+        )
+      } else {
+        railwayUiFlow.value = RailwayUiSnapshot(stage = RailwayGateStage.API_GATE)
+      }
+      viewModelScope.launch {
+        repo.flushPendingTamperReports(deviceShieldId, deviceName)
+      }
+      if (integrityOk) {
+        PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
+        startElapsedAndVipCountdownTicker()
+        refreshInitialStartupState()
+      }
+    } else {
+      viewModelScope.launch {
+        val startup = withContext(Dispatchers.IO) {
+          DeviceStartupSnapshot(
+            integrityOk = IntegrityGuard.verifyOrExit(app),
+            localVip = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName),
+            savedRailway = repo.loadRailwaySession(),
+            routeSettings = repo.loadNetworkRouteSettings(),
+          )
+        }
+        val integrityOk = startup.integrityOk
+        val localVip = startup.localVip
+        val savedRailway = startup.savedRailway
+        networkRouteSettingsFlow.value = startup.routeSettings
+        applyVerifiedVipState(localVip)
+        if (savedRailway != null && savedRailway.modulesReady) {
+          railwayUiFlow.value = RailwayUiSnapshot(
             stage = RailwayGateStage.READY,
             accountLabel = savedRailway.accountEmail.ifBlank { savedRailway.accountName }.ifBlank { savedRailway.userId },
             runnerUrl = savedRailway.runnerUrl,
@@ -553,50 +645,17 @@ class PyRunnerViewModel(
             setupMessage = "Cloud runtime connected",
           )
         } else {
-          RailwayUiSnapshot(stage = RailwayGateStage.API_GATE)
+          railwayUiFlow.value = RailwayUiSnapshot(stage = RailwayGateStage.API_GATE)
         }
-        PyRunnerUiState(
-          hasOverlayPermission = Settings.canDrawOverlays(app),
-          vipState = initVip,
-          vipFreePost = repo.loadCachedVipFreePost(),
-          globalConfig = initCfg,
-          adminLockoutStatus = repo.getLocalAdminLockoutStatus(),
-          currentSigningCertSha256 = currentSigningCertSha256,
-          permanentLockReason = IntegrityGuard.permanentLockReason.value,
-          isTopNotificationDismissed = (savedDismissedSig != null && savedDismissedSig == initSig),
-          isGatewayConnected = false,
-          railwayUiState = initRailway,
-          networkRouteSettings = repo.loadNetworkRouteSettings(),
-        )
-      },
-    )
-
-  init {
-    val integrityOk = IntegrityGuard.verifyOrExit(app)
-    applyTerminalBufferConfig(globalConfigFlow.value)
-    val initialLocalVip = repo.loadCurrentLocalVipAccess(deviceShieldId, deviceName)
-    applyVerifiedVipState(initialLocalVip)
-    isGatewayConnectedFlow.value = false
-    val savedRailway = repo.loadRailwaySession()
-    if (savedRailway != null && savedRailway.modulesReady) {
-      railwayUiFlow.value = RailwayUiSnapshot(
-        stage = RailwayGateStage.READY,
-        accountLabel = savedRailway.accountEmail.ifBlank { savedRailway.accountName }.ifBlank { savedRailway.userId },
-        runnerUrl = savedRailway.runnerUrl,
-        setupPhase = "READY",
-        setupProgress = 1f,
-        setupMessage = "Cloud runtime connected",
-      )
-    } else {
-      railwayUiFlow.value = RailwayUiSnapshot(stage = RailwayGateStage.API_GATE)
-    }
-    viewModelScope.launch {
-      repo.flushPendingTamperReports(deviceShieldId, deviceName)
-    }
-    if (integrityOk) {
-      PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
-      startElapsedAndVipCountdownTicker()
-      refreshInitialStartupState()
+        launch(Dispatchers.IO) {
+          repo.flushPendingTamperReports(deviceShieldId, deviceName)
+        }
+        if (integrityOk) {
+          PythonRuntimeManager.bootstrapRuntimePackagesIfNeeded(app)
+          startElapsedAndVipCountdownTicker()
+          refreshInitialStartupState()
+        }
+      }
     }
   }
 
@@ -1145,7 +1204,12 @@ class PyRunnerViewModel(
   }
 
   fun onAppForegrounded() {
-    if (!IntegrityGuard.verifyOrExit(app)) return
+    if (IntegrityGuard.permanentLockReason.value != null) return
+    if (com.example.security.NativeShieldBridge.isRobolectricHost()) {
+      if (!IntegrityGuard.verifyOrExit(app)) return
+    } else {
+      IntegrityGuard.verifyOrExitAsync(app)
+    }
     val isAdmin = vipStateFlow.value.isAdmin
     val isVip = vipStateFlow.value.vipActive
     val embeddedGateway = repo.hasEmbeddedVercelGateway()
