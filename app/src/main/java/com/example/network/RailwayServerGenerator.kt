@@ -14,7 +14,7 @@ object RailwayServerGenerator {
   const val FILE_SERVER_PY = "railway_server.py"
   const val FILE_REQUIREMENTS = "requirements.txt"
   const val FILE_DOCKERFILE = "Dockerfile"
-  const val SERVER_REV = 14
+  const val SERVER_REV = 15
 
   private const val B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -1122,7 +1122,9 @@ def _build_child_env(py_path: str, route_mode: str, proxy_url: str, tunnel: _Tun
     return env
 
 
+@app.get("/")
 @app.get("/health")
+@app.get("/healthcheck")
 def health():
     return jsonify({
         "ok": True, "service": "linux-ubuntu-runner",
@@ -1703,7 +1705,37 @@ def session_delete_accounts():
     return jsonify({"ok": True, "deleted": deleted, "count": len(deleted)})
 
 
+def _compute_bind_args():
+    cands = ["8080", "7681", str(os.environ.get("PORT", "")).strip()]
+    free = []
+    seen = set()
+    for p in cands:
+        if not p.isdigit() or p in seen:
+            continue
+        seen.add(p)
+        port_num = int(p)
+        if not (1 <= port_num <= 65535):
+            continue
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("0.0.0.0", port_num))
+            free.append(f"-b 0.0.0.0:{port_num}")
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    if not free:
+        free = ["-b 0.0.0.0:8080"]
+    return " ".join(free)
+
+
 if __name__ == "__main__":
+    if "--bind-args" in sys.argv:
+        print(_compute_bind_args())
+        sys.exit(0)
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")), threaded=True)
 """.trimIndent() + "\n"
 }

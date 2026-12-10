@@ -96,7 +96,7 @@ object RailwayApiClient {
 
   private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-  private const val DEFAULT_CLOUD_PYTHON_IMAGE = "two-workspaces/linux:930f607"
+  private const val DEFAULT_CLOUD_PYTHON_IMAGE = "ghcr.io/two-workspaces/linux:930f607"
   private const val LINUX_TEMPLATE_CODE = "linux"
   private const val LINUX_IMAGE_PREFIX = "two-workspaces/linux"
   private const val DEFAULT_PROJECT_NAME = "linux-server"
@@ -497,6 +497,7 @@ object RailwayApiClient {
     val serviceId: String,
     val existingDomain: String,
     val serviceName: String = "",
+    val existingTargetPort: Int = 0,
   )
 
   private data class ProvisionOutcome(
@@ -552,6 +553,7 @@ object RailwayApiClient {
         }
         if (matchTier < 0 || svcId.isBlank()) continue
         var foundDomain = ""
+        var foundTargetPort = 0
         val instEdges = svcNode.optJSONObject("serviceInstances")?.optJSONArray("edges")
         if (instEdges != null) {
           for (iIdx in 0 until instEdges.length()) {
@@ -560,10 +562,12 @@ object RailwayApiClient {
             if (instEnvId != envId) continue
             val svcDomains = instNode.optJSONObject("domains")?.optJSONArray("serviceDomains") ?: continue
             for (dIdx in 0 until svcDomains.length()) {
-              val domain = svcDomains.optJSONObject(dIdx)?.optString("domain", "").orEmpty().trim()
+              val domObj = svcDomains.optJSONObject(dIdx) ?: continue
+              val domain = domObj.optString("domain", "").trim()
               val norm = normalizeRunnerBaseUrl(domain)
               if (norm.isNotEmpty()) {
                 foundDomain = norm
+                foundTargetPort = domObj.optInt("targetPort", 0)
                 break
               }
             }
@@ -576,6 +580,7 @@ object RailwayApiClient {
           serviceId = svcId,
           existingDomain = foundDomain,
           serviceName = svcName,
+          existingTargetPort = foundTargetPort,
         )
         val domainPenalty = if (foundDomain.isNotEmpty()) 0 else 10
         candidates.add((matchTier * 2 + domainPenalty) to candidate)
@@ -744,7 +749,7 @@ object RailwayApiClient {
     envId: String,
     priorServiceIds: Set<String>,
     context: Context?,
-  ): Pair<String, String>? {
+  ): Triple<String, String, Int>? {
     val resp = runCatching {
       postGraphQl(
         token = token,
@@ -762,7 +767,7 @@ object RailwayApiClient {
                       edges {
                         node {
                           environmentId
-                          domains { serviceDomains { domain } }
+                          domains { serviceDomains { domain targetPort } }
                         }
                       }
                     }
@@ -782,15 +787,16 @@ object RailwayApiClient {
       ?.optJSONObject("services")
       ?.optJSONArray("edges") ?: return null
 
-    var newNamedLinux: Pair<String, String>? = null
-    var newAny: Pair<String, String>? = null
-    var namedLinux: Pair<String, String>? = null
+    var newNamedLinux: Triple<String, String, Int>? = null
+    var newAny: Triple<String, String, Int>? = null
+    var namedLinux: Triple<String, String, Int>? = null
     for (sIdx in 0 until svcEdges.length()) {
       val svcNode = svcEdges.optJSONObject(sIdx)?.optJSONObject("node") ?: continue
       val sid = svcNode.optString("id", "").trim()
       if (sid.isBlank()) continue
       val sName = svcNode.optString("name", "").trim().lowercase()
       var foundDomain = ""
+      var foundTargetPort = 0
       val instEdges = svcNode.optJSONObject("serviceInstances")?.optJSONArray("edges")
       if (instEdges != null) {
         for (iIdx in 0 until instEdges.length()) {
@@ -798,9 +804,11 @@ object RailwayApiClient {
           if (instNode.optString("environmentId", envId) != envId) continue
           val doms = instNode.optJSONObject("domains")?.optJSONArray("serviceDomains") ?: continue
           for (dIdx in 0 until doms.length()) {
-            val norm = normalizeRunnerBaseUrl(doms.optJSONObject(dIdx)?.optString("domain", "").orEmpty())
+            val domObj = doms.optJSONObject(dIdx) ?: continue
+            val norm = normalizeRunnerBaseUrl(domObj.optString("domain", ""))
             if (norm.isNotEmpty()) {
               foundDomain = norm
+              foundTargetPort = domObj.optInt("targetPort", 0)
               break
             }
           }
@@ -809,14 +817,14 @@ object RailwayApiClient {
       }
       val isNew = sid !in priorServiceIds
       if (isNew && sName == DEFAULT_SERVICE_NAME) {
-        newNamedLinux = sid to foundDomain
+        newNamedLinux = Triple(sid, foundDomain, foundTargetPort)
         break
       }
       if (isNew && newAny == null) {
-        newAny = sid to foundDomain
+        newAny = Triple(sid, foundDomain, foundTargetPort)
       }
       if (sName == DEFAULT_SERVICE_NAME && namedLinux == null) {
-        namedLinux = sid to foundDomain
+        namedLinux = Triple(sid, foundDomain, foundTargetPort)
       }
     }
     return newNamedLinux ?: newAny ?: namedLinux
@@ -829,7 +837,7 @@ object RailwayApiClient {
     envId: String,
     priorServiceIds: Set<String>,
     context: Context?,
-  ): Pair<String, String>? {
+  ): Triple<String, String, Int>? {
     if (spec.templateId.isBlank() || spec.serializedConfig == null) return null
     val deployQuery = """
       mutation DeployLinuxTemplate(${'$'}input: TemplateDeployV2Input!) {
@@ -933,6 +941,7 @@ object RailwayApiClient {
     var envId = existingRunner?.envId.orEmpty()
     var serviceId = existingRunner?.serviceId.orEmpty()
     var existingDomain = existingRunner?.existingDomain.orEmpty()
+    var existingTargetPort = existingRunner?.existingTargetPort ?: 0
     var existingSourceImage = if (serviceId.isNotBlank() && envId.isNotBlank()) {
       fetchServiceSourceImage(token, serviceId, envId, context)
     } else {
@@ -1010,8 +1019,13 @@ object RailwayApiClient {
     val enforcedImageOverride = runnerImage.trim().takeIf { isExpectedLinuxTemplateImage(it) }.orEmpty()
     val useZeroConfigInlineBootstrap = true
     val templateSpec = fetchLinuxTemplateSpec(token, context)
-    val desiredLinuxImage = enforcedImageOverride.ifBlank {
+    val rawDesiredLinuxImage = enforcedImageOverride.ifBlank {
       templateSpec.image.takeIf { isExpectedLinuxTemplateImage(it) } ?: DEFAULT_CLOUD_PYTHON_IMAGE
+    }
+    val desiredLinuxImage = if (rawDesiredLinuxImage.startsWith(LINUX_IMAGE_PREFIX, ignoreCase = true)) {
+      "ghcr.io/$rawDesiredLinuxImage"
+    } else {
+      rawDesiredLinuxImage
     }
     val desiredMountPath = templateSpec.volumeMountPath.ifBlank { "/data" }
     val createdNewService = serviceId.isBlank()
@@ -1032,6 +1046,9 @@ object RailwayApiClient {
           serviceId = tplResult.first
           if (existingDomain.isBlank() && tplResult.second.isNotBlank()) {
             existingDomain = tplResult.second
+          }
+          if (existingTargetPort <= 0 && tplResult.third > 0) {
+            existingTargetPort = tplResult.third
           }
           deployedViaTemplate = true
         }
@@ -1071,6 +1088,7 @@ object RailwayApiClient {
             envId = legacyFallback.envId
             serviceId = legacyFallback.serviceId
             existingDomain = legacyFallback.existingDomain
+            existingTargetPort = legacyFallback.existingTargetPort
             existingSourceImage = "upgrade_required"
           } else {
             return ProvisionOutcome(
@@ -1110,6 +1128,11 @@ object RailwayApiClient {
     if (useZeroConfigInlineBootstrap) {
       val effectiveLinuxImage = desiredLinuxImage.ifBlank { DEFAULT_CLOUD_PYTHON_IMAGE }
       val bootB64 = RailwayServerGenerator.generateCompressedBootstrapB64()
+      val effectivePort = when {
+        existingTargetPort > 0 -> existingTargetPort.toString()
+        existingDomain.isNotBlank() || deployedViaTemplate -> "7681"
+        else -> "8080"
+      }
       val varVars = JSONObject().apply {
         put(
           "input",
@@ -1120,7 +1143,9 @@ object RailwayApiClient {
             put(
               "variables",
               JSONObject().apply {
-                put("PORT", "8080")
+                put("PORT", effectivePort)
+                put("APP_PORT", "8080")
+                put("RAILWAY_HEALTHCHECK_TIMEOUT_SEC", "600")
                 put("PYTHONUNBUFFERED", "1")
                 put("PIP_NO_CACHE_DIR", "1")
                 put("TZ", "Asia/Dhaka")
@@ -1146,7 +1171,7 @@ object RailwayApiClient {
         return ProvisionOutcome(errorMessage = "Railway environment configuration failed: $varErr")
       }
 
-      val startCmd = "/bin/sh -c 'export DEBIAN_FRONTEND=noninteractive; if [ -d /data ] && [ -w /data ]; then RUN_DIR=/data/runner; mkdir -p \"${'$'}RUN_DIR/workspace\"; if [ -d /srv ] && [ ! -e /srv/runner ]; then ln -s \"${'$'}RUN_DIR\" /srv/runner 2>/dev/null || true; fi; else RUN_DIR=/srv/runner; if ! mkdir -p \"${'$'}RUN_DIR\" 2>/dev/null || [ ! -w \"${'$'}RUN_DIR\" ]; then RUN_DIR=/tmp/runner; mkdir -p \"${'$'}RUN_DIR\"; fi; fi; mkdir -p \"${'$'}RUN_DIR/workspace\"; if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v gzip >/dev/null 2>&1 || [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 ca-certificates curl gzip >/dev/null; fi; if [ ! -x /usr/local/bin/uv ] && ! command -v uv >/dev/null 2>&1; then (curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh >/dev/null 2>&1) || true; fi; if ! python3 -c \"import flask,gunicorn,Crypto\" >/dev/null 2>&1; then (/usr/local/bin/uv pip install --system --break-system-packages -q flask gunicorn pycryptodome 2>/dev/null || uv pip install --system --break-system-packages -q flask gunicorn pycryptodome 2>/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip >/dev/null && (python3 -m pip install --no-cache-dir --prefer-binary -q --break-system-packages flask gunicorn pycryptodome || python3 -m pip install --no-cache-dir --prefer-binary -q flask gunicorn pycryptodome))); fi; echo \"${'$'}ARIYAN_BOOT_PY\" | base64 -d | gzip -d > \"${'$'}RUN_DIR/s.py\" && ARIYAN_WORKSPACE_DIR=\"${'$'}RUN_DIR/workspace\" exec python3 -m gunicorn -b 0.0.0.0:${'$'}{PORT:-8080} --workers 1 --threads 64 --keep-alive 5 --timeout 0 --chdir \"${'$'}RUN_DIR\" s:app'"
+      val startCmd = "/bin/sh -c 'export DEBIAN_FRONTEND=noninteractive; if [ -d /data ] && [ -w /data ]; then mkdir -p /data/srv /data/root 2>/dev/null || true; RUN_DIR=/data/runner; mkdir -p \"${'$'}RUN_DIR/workspace\"; if [ -d /srv ] && [ ! -e /srv/runner ]; then ln -s \"${'$'}RUN_DIR\" /srv/runner 2>/dev/null || true; fi; else RUN_DIR=/srv/runner; if ! mkdir -p \"${'$'}RUN_DIR\" 2>/dev/null || [ ! -w \"${'$'}RUN_DIR\" ]; then RUN_DIR=/tmp/runner; mkdir -p \"${'$'}RUN_DIR\"; fi; fi; mkdir -p \"${'$'}RUN_DIR/workspace\"; if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v gzip >/dev/null 2>&1 || [ ! -f /etc/ssl/certs/ca-certificates.crt ]; then apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 ca-certificates curl gzip >/dev/null; fi; if [ ! -x /usr/local/bin/uv ] && ! command -v uv >/dev/null 2>&1; then (curl -LsSf --connect-timeout 8 --max-time 25 https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh >/dev/null 2>&1) || true; fi; if ! python3 -c \"import flask,gunicorn,Crypto\" >/dev/null 2>&1; then (/usr/local/bin/uv pip install --system --break-system-packages -q flask gunicorn pycryptodome 2>/dev/null || uv pip install --system --break-system-packages -q flask gunicorn pycryptodome 2>/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip >/dev/null && (python3 -m pip install --no-cache-dir --prefer-binary -q --break-system-packages flask gunicorn pycryptodome || python3 -m pip install --no-cache-dir --prefer-binary -q flask gunicorn pycryptodome))); fi; echo \"${'$'}ARIYAN_BOOT_PY\" | base64 -d | gzip -d > \"${'$'}RUN_DIR/s.py\" || exit 1; BIND_ARGS=${'$'}(python3 \"${'$'}RUN_DIR/s.py\" --bind-args 2>/dev/null || echo \"-b 0.0.0.0:8080 -b 0.0.0.0:7681\"); ARIYAN_WORKSPACE_DIR=\"${'$'}RUN_DIR/workspace\" exec python3 -m gunicorn ${'$'}BIND_ARGS --workers 1 --threads 64 --keep-alive 5 --timeout 0 --chdir \"${'$'}RUN_DIR\" s:app'"
       val updateQuery = """
         mutation UpdateServiceInstance(${'$'}serviceId: String!, ${'$'}environmentId: String!, ${'$'}input: ServiceInstanceUpdateInput!) {
           serviceInstanceUpdate(serviceId: ${'$'}serviceId, environmentId: ${'$'}environmentId, input: ${'$'}input)
@@ -1155,54 +1180,45 @@ object RailwayApiClient {
       val existingAlreadyLinuxImage = isExpectedLinuxTemplateImage(existingSourceImage)
       val preserveExistingLinuxTemplate = enforcedImageOverride.isBlank() &&
         (deployedViaTemplate || (!createdNewService && existingAlreadyLinuxImage))
-      val noSourceAttempts = listOf(
-        JSONObject().apply {
-          put("serviceId", serviceId)
-          put("environmentId", envId)
-          put(
-            "input",
-            JSONObject().apply {
-              put("startCommand", startCmd)
-              put("region", NetworkRouteSettings.DEFAULT_RAILWAY_REGION)
-            },
-          )
-        },
-        JSONObject().apply {
-          put("serviceId", serviceId)
-          put("environmentId", envId)
-          put(
-            "input",
-            JSONObject().apply {
-              put("startCommand", startCmd)
-            },
-          )
-        },
-      )
-      val withSourceAttempts = listOf(
-        JSONObject().apply {
-          put("serviceId", serviceId)
-          put("environmentId", envId)
-          put(
-            "input",
-            JSONObject().apply {
+      val allowRegionOverride = createdNewService
+      fun buildUpdatePayload(
+        includeSource: Boolean,
+        includeHealthcheck: Boolean,
+        includeRegion: Boolean,
+      ): JSONObject = JSONObject().apply {
+        put("serviceId", serviceId)
+        put("environmentId", envId)
+        put(
+          "input",
+          JSONObject().apply {
+            if (includeSource) {
               put("source", JSONObject().apply { put("image", effectiveLinuxImage) })
-              put("startCommand", startCmd)
+            }
+            put("startCommand", startCmd)
+            if (includeHealthcheck) {
+              put("healthcheckPath", "/health")
+              put("healthcheckTimeout", 300)
+            }
+            if (includeRegion) {
               put("region", NetworkRouteSettings.DEFAULT_RAILWAY_REGION)
-            },
-          )
-        },
-        JSONObject().apply {
-          put("serviceId", serviceId)
-          put("environmentId", envId)
-          put(
-            "input",
-            JSONObject().apply {
-              put("source", JSONObject().apply { put("image", effectiveLinuxImage) })
-              put("startCommand", startCmd)
-            },
-          )
-        },
-      )
+            }
+          },
+        )
+      }
+      val noSourceAttempts = buildList {
+        if (allowRegionOverride) {
+          add(buildUpdatePayload(includeSource = false, includeHealthcheck = true, includeRegion = true))
+        }
+        add(buildUpdatePayload(includeSource = false, includeHealthcheck = true, includeRegion = false))
+        add(buildUpdatePayload(includeSource = false, includeHealthcheck = false, includeRegion = false))
+      }
+      val withSourceAttempts = buildList {
+        if (allowRegionOverride) {
+          add(buildUpdatePayload(includeSource = true, includeHealthcheck = true, includeRegion = true))
+        }
+        add(buildUpdatePayload(includeSource = true, includeHealthcheck = true, includeRegion = false))
+        add(buildUpdatePayload(includeSource = true, includeHealthcheck = false, includeRegion = false))
+      }
       val instAttempts = if (preserveExistingLinuxTemplate) {
         noSourceAttempts + withSourceAttempts
       } else {
@@ -1322,7 +1338,7 @@ object RailwayApiClient {
                         edges {
                           node {
                             environmentId
-                            domains { serviceDomains { domain } }
+                            domains { serviceDomains { domain targetPort } }
                           }
                         }
                       }
@@ -1352,7 +1368,7 @@ object RailwayApiClient {
                         edges {
                           node {
                             environmentId
-                            domains { serviceDomains { domain } }
+                            domains { serviceDomains { domain targetPort } }
                           }
                         }
                       }
@@ -1454,7 +1470,7 @@ object RailwayApiClient {
                           node {
                             environmentId
                             domains {
-                              serviceDomains { domain }
+                              serviceDomains { domain targetPort }
                             }
                           }
                         }
@@ -1559,7 +1575,7 @@ object RailwayApiClient {
                               edges {
                                 node {
                                   environmentId
-                                  domains { serviceDomains { domain } }
+                                  domains { serviceDomains { domain targetPort } }
                                 }
                               }
                             }
@@ -1626,7 +1642,7 @@ object RailwayApiClient {
                               edges {
                                 node {
                                   environmentId
-                                  domains { serviceDomains { domain } }
+                                  domains { serviceDomains { domain targetPort } }
                                 }
                               }
                             }

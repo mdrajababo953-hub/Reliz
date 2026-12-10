@@ -1476,7 +1476,9 @@ class SecurityHardeningRobolectricTest {
         assertEquals("https://linux-tpl-user.up.railway.app", info.runnerUrl)
         val normalizedBodies = recordedBodies.map { it.replace("\\/", "/") }
         assertTrue(normalizedBodies.any { it.contains("DeployLinuxTemplate") && it.contains("tpl_linux_official") })
-        assertTrue(normalizedBodies.any { it.contains("ARIYAN_SERVER_IMAGE") && it.contains("two-workspaces/linux:930f607") })
+        assertTrue(normalizedBodies.any { it.contains("ARIYAN_SERVER_IMAGE") && it.contains("ghcr.io/two-workspaces/linux:930f607") })
+        assertTrue(normalizedBodies.any { it.contains("APP_PORT") && it.contains("\"PORT\":\"7681\"") })
+        assertTrue(normalizedBodies.any { it.contains("UpdateServiceInstance") && it.contains("\"healthcheckPath\":\"/health\"") })
         assertFalse(normalizedBodies.any { it.contains("serviceCreate") })
         assertFalse(normalizedBodies.any { it.contains("ubuntu:24.04") })
       } finally {
@@ -1581,12 +1583,151 @@ class SecurityHardeningRobolectricTest {
           normalizedBodies.any {
             it.contains("CreateService") &&
               it.contains("\"name\":\"linux\"") &&
-              it.contains("two-workspaces/linux:930f607")
+              it.contains("ghcr.io/two-workspaces/linux:930f607")
           },
         )
         assertTrue(normalizedBodies.any { it.contains("CreatePersistentLinuxVolume") && it.contains("/data") })
-        assertTrue(normalizedBodies.any { it.contains("UpdateServiceInstance") && it.contains("two-workspaces/linux:930f607") })
+        assertTrue(normalizedBodies.any { it.contains("UpdateServiceInstance") && it.contains("ghcr.io/two-workspaces/linux:930f607") })
         assertFalse(normalizedBodies.any { it.contains("ubuntu:24.04") })
+      } finally {
+        RailwayApiClient.robolectricGraphQlUrlOverride = null
+        RailwayApiClient.robolectricHealthProbeOverride = null
+        server.stop(0)
+      }
+    }
+
+  @Test
+  fun `railway connects pre-opened linux template service preserving targetPort 7681 and keeping existing region`() =
+    kotlinx.coroutines.runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val recordedBodies = mutableListOf<String>()
+      val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+      server.createContext("/graphql/v2") { ex ->
+        val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        recordedBodies.add(body)
+        val q = org.json.JSONObject(body).optString("query", "")
+        val respJson = when {
+          q.contains("VerifyRailwayAccount") -> """
+            {
+              "data": {
+                "me": {
+                  "id": "usr_pre_1",
+                  "email": "user@gmail.com",
+                  "name": "Gmail User",
+                  "workspaces": [{ "id": "ws_pre_1", "name": "Personal" }],
+                  "projects": {
+                    "edges": [{
+                      "node": {
+                        "id": "proj_pre_1",
+                        "name": "respectful-prosperity",
+                        "environments": { "edges": [{ "node": { "id": "env_pre_1", "name": "production" } }] },
+                        "services": {
+                          "edges": [{
+                            "node": {
+                              "id": "svc_preopened_linux",
+                              "name": "linux",
+                              "serviceInstances": {
+                                "edges": [{
+                                  "node": {
+                                    "environmentId": "env_pre_1",
+                                    "domains": {
+                                      "serviceDomains": [{
+                                        "domain": "linux-production-023cbd80.up.railway.app",
+                                        "targetPort": 7681
+                                      }]
+                                    }
+                                  }
+                                }]
+                              }
+                            }
+                          }]
+                        }
+                      }
+                    }]
+                  }
+                }
+              }
+            }
+          """.trimIndent()
+          q.contains("ServiceInstanceSource") -> """
+            {
+              "data": {
+                "serviceInstance": {
+                  "id": "si_pre_1",
+                  "source": {
+                    "image": "ghcr.io/two-workspaces/linux:930f607",
+                    "repo": null
+                  }
+                }
+              }
+            }
+          """.trimIndent()
+          q.contains("GetLinuxTemplate") -> """
+            {
+              "data": {
+                "template": {
+                  "id": "tpl_linux_official",
+                  "name": "Linux",
+                  "serializedConfig": {
+                    "services": {
+                      "svc_cfg_1": {
+                        "name": "linux",
+                        "source": { "image": "ghcr.io/two-workspaces/linux:930f607" },
+                        "volumeMounts": { "vol_1": { "mountPath": "/data" } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          """.trimIndent()
+          q.contains("UpsertVars") -> """{"data":{"variableCollectionUpsert":true}}"""
+          q.contains("UpdateServiceInstance") -> """{"data":{"serviceInstanceUpdate":true}}"""
+          q.contains("DeployService") -> """{"data":{"serviceInstanceDeploy":true}}"""
+          else -> """{"data":{}}"""
+        }
+        val bytes = respJson.toByteArray(Charsets.UTF_8)
+        ex.responseHeaders.add("Content-Type", "application/json")
+        ex.sendResponseHeaders(200, bytes.size.toLong())
+        ex.responseBody.use { it.write(bytes) }
+      }
+      server.start()
+      try {
+        RailwayApiClient.robolectricGraphQlUrlOverride = "http://127.0.0.1:${server.address.port}/graphql/v2"
+        RailwayApiClient.robolectricHealthProbeOverride = { false }
+
+        val info = RailwayApiClient.verifyTokenAndResolveRunner(
+          context = context,
+          rawToken = "rw_test_preopened_gmail_1234567890",
+        )
+        assertTrue(info.ok)
+        assertEquals("proj_pre_1", info.projectId)
+        assertEquals("svc_preopened_linux", info.serviceId)
+        assertEquals("https://linux-production-023cbd80.up.railway.app", info.runnerUrl)
+
+        val normalizedBodies = recordedBodies.map { it.replace("\\/", "/") }
+        assertFalse(normalizedBodies.any { it.contains("projectCreate") })
+        assertFalse(normalizedBodies.any { it.contains("serviceCreate") })
+        assertFalse(normalizedBodies.any { it.contains("DeployLinuxTemplate") })
+        assertFalse(normalizedBodies.any { it.contains("serviceDomainCreate") })
+        assertTrue(
+          normalizedBodies.any {
+            it.contains("UpsertVars") &&
+              it.contains("\"PORT\":\"7681\"") &&
+              it.contains("\"APP_PORT\":\"8080\"") &&
+              it.contains("\"RAILWAY_HEALTHCHECK_TIMEOUT_SEC\":\"600\"") &&
+              it.contains("ghcr.io/two-workspaces/linux:930f607")
+          },
+        )
+        assertTrue(
+          normalizedBodies.any {
+            it.contains("UpdateServiceInstance") &&
+              it.contains("\"healthcheckPath\":\"/health\"") &&
+              it.contains("--bind-args") &&
+              !it.contains("\"region\"")
+          },
+        )
+        assertTrue(normalizedBodies.any { it.contains("DeployService") && it.contains("svc_preopened_linux") })
       } finally {
         RailwayApiClient.robolectricGraphQlUrlOverride = null
         RailwayApiClient.robolectricHealthProbeOverride = null

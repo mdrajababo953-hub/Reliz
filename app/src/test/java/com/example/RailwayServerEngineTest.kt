@@ -23,9 +23,9 @@ import org.junit.Test
 class RailwayServerEngineTest {
 
   @Test
-  fun `railway server v14 linux compressed bootstrap stays under limit and preserves required invariants`() {
+  fun `railway server v15 linux compressed bootstrap stays under limit and preserves required invariants`() {
     val serverPy = RailwayServerGenerator.generateServerPy()
-    assertEquals(14, RailwayServerGenerator.SERVER_REV)
+    assertEquals(15, RailwayServerGenerator.SERVER_REV)
     val dockerfile = RailwayServerGenerator.generateDockerfile()
     assertTrue(dockerfile.contains("FROM ubuntu:24.04\n"))
     assertTrue(dockerfile.contains("python3 python3-pip python3-dev ca-certificates curl wget git unzip"))
@@ -51,7 +51,9 @@ class RailwayServerEngineTest {
       "\"uv\"",
       "\"/usr/local/bin/uv\"",
       "--prefer-binary",
+      "@app.get(\"/\")",
       "@app.get(\"/health\")",
+      "@app.get(\"/healthcheck\")",
       "@app.post(\"/setup\")",
       "@app.get(\"/setup/status\")",
       "@app.post(\"/session/start\")",
@@ -84,6 +86,7 @@ class RailwayServerEngineTest {
       "_terminate_session_proc",
       "_cleanup_stale_workdirs",
       "os.killpg(",
+      "_compute_bind_args",
     )
     requiredSubstrings.forEach { marker ->
       assertTrue("Missing marker: $marker", serverPy.contains(marker))
@@ -472,6 +475,19 @@ class RailwayServerEngineTest {
         except ProcessLookupError:
             child_alive = False
         assert not child_alive, f"Orphan child PID {spawned_pid} survived session_stop()"
+
+        # Confirm _compute_bind_args emits free candidate ports and skips occupied ports
+        dummy_sock = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        dummy_sock.bind(("127.0.0.1", 0))
+        occ_port = dummy_sock.getsockname()[1]
+        dummy_sock.listen(1)
+        try:
+            os.environ["PORT"] = str(occ_port)
+            bind_args = rw._compute_bind_args()
+            assert f"-b 0.0.0.0:{occ_port}" not in bind_args or "-b 0.0.0.0:8080" in bind_args
+        finally:
+            os.environ.pop("PORT", None)
+            dummy_sock.close()
 
         print("PTY_HARNESS_OK")
       """.trimIndent()

@@ -843,7 +843,7 @@ class PyRunnerViewModel(
       }
 
       val bootStartMs = SystemClock.elapsedRealtime()
-      val bootBudgetMs = 180_000L
+      val bootBudgetMs = 240_000L
       val bootDeadlineMs = bootStartMs + bootBudgetMs
       var containerHealthy = RailwayApiClient.checkRunnerHealth(acct.runnerUrl, token)
       while (!containerHealthy && isActive && SystemClock.elapsedRealtime() < bootDeadlineMs) {
@@ -851,8 +851,8 @@ class PyRunnerViewModel(
         val elapsedSec = (elapsedMs / 1000L).toInt()
         val frac = (elapsedMs.toFloat() / bootBudgetMs.toFloat()).coerceIn(0f, 1f)
         val bootMsg = when {
-          elapsedSec < 25 -> "Deploying Linux server (${elapsedSec}s)…"
-          elapsedSec < 60 -> "Booting Python & .A9X engine on Linux (${elapsedSec}s)…"
+          elapsedSec < 30 -> "Deploying Linux server (${elapsedSec}s)…"
+          elapsedSec < 90 -> "Booting Python & .A9X engine on Linux (${elapsedSec}s)…"
           else -> "Waiting for Railway HTTPS route readiness (${elapsedSec}s)…"
         }
         railwayUiFlow.update {
